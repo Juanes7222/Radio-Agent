@@ -7,11 +7,22 @@ import { CODECS, buildArgs, classifyFailure, lastMeaningfulLine, logSettings, re
 import { SourceError, createSourceClient } from './source-client.js';
 import { createStationWatcher } from './station-watch.js';
 
-const MAX_ATTEMPTS = 6;
 const RETRY_BASE_MS = 1000;
-const RETRY_MAX_MS = 15000;
+const RETRY_MAX_MS = 30000;
 const STOP_GRACE_MS = 2000;
 const STABLE_AFTER_MS = 30000;
+// A capture device can be slow to wake (Bluetooth microphones especially).
+// No source is connected until ffmpeg produces real audio, so the harbour
+// cannot time out while the encoder is still starting.
+const STARTUP_TIMEOUT_MS = 60000;
+// A capture that stays alive but produces far less audio than the configured
+// bitrate is not usable: Liquidsoap starves and falls back to the AutoDJ.
+const THROUGHPUT_WINDOW_MS = 15000;
+const MIN_THROUGHPUT_RATIO = 0.1;
+const LOW_THROUGHPUT_WINDOWS = 2;
+// Audio produced while the source handshake completes. Bounded so a slow
+// handshake never turns into an unbounded memory buffer or stale audio.
+const MAX_PENDING_BYTES = 64 * 1024;
 
 let child = null;
 let source = null;
@@ -20,6 +31,15 @@ let detail = null;
 let attempts = 0;
 let retryTimer = null;
 let stableTimer = null;
+let startupTimer = null;
+let healthTimer = null;
+let healthLastBytes = 0;
+let healthLastAt = 0;
+let lowThroughputWindows = 0;
+let pendingChunks = [];
+let pendingBytes = 0;
+let connecting = false;
+let firstAudioAt = null;
 let startedAt = null;
 let liveAt = null;
 let stderrTail = [];
@@ -28,9 +48,42 @@ let runId = 0;
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+function stopHealthWatch() {
+    clearInterval(healthTimer);
+    healthTimer = null;
+    lowThroughputWindows = 0;
+}
+
+function clearPendingAudio() {
+    pendingChunks = [];
+    pendingBytes = 0;
+    connecting = false;
+}
+
+/** Keeps only the newest audio while the source connection is being opened. */
+function keepPending(chunk) {
+    pendingChunks.push(chunk);
+    pendingBytes += chunk.length;
+    while (pendingBytes > MAX_PENDING_BYTES && pendingChunks.length > 1) {
+        pendingBytes -= pendingChunks.shift().length;
+    }
+}
+
 const stationWatcher = createStationWatcher({
     baseUrl: config.stationStatusUrl,
-    streamerUser: config.azuracast.sourceUser,
+    // Read at poll time: the panel can change the source user at runtime.
+    streamerUser: () => config.azuracast.sourceUser,
+    onOffAir: reason => {
+        // Only recover when the station has no live source at all. Another
+        // streamer on the mount must never be kicked by an automatic retry.
+        if (state !== 'live' || !source) return;
+
+        logger.warn(`station reports the live audio is off air (${reason}); restarting the encoder`);
+        // This run was on air once, so it is not a configuration error: give
+        // it a fresh retry budget and try the whole pipeline again.
+        attempts = 0;
+        abortRun(runId, `la emisora no confirma el audio en vivo: ${reason}`, { fatal: false });
+    },
 });
 
 function setState(next, nextDetail = null) {
@@ -72,21 +125,76 @@ function closeSource() {
 function clearRunTimers() {
     clearTimeout(retryTimer);
     clearTimeout(stableTimer);
+    clearTimeout(startupTimer);
     retryTimer = null;
     stableTimer = null;
+    startupTimer = null;
+    stopHealthWatch();
+    clearPendingAudio();
 }
 
 function markLive() {
+    if (state === 'live') return;
+
     setState('live');
     liveAt = Date.now();
     logger.info(`stream is live (${Math.round((liveAt - startedAt) / 100) / 10}s)`);
     stationWatcher.start();
+    startHealthWatch();
 
     // A stream that stayed up for a while has proven itself: give it a fresh
-    // set of retries so a long session never exhausts them.
+    // retry count so the status keeps reflecting recent failures.
     clearTimeout(stableTimer);
     stableTimer = setTimeout(() => { attempts = 0; }, STABLE_AFTER_MS);
     stableTimer.unref?.();
+}
+
+function startHealthWatch() {
+    stopHealthWatch();
+
+    const stats = source?.stats();
+    healthLastBytes = stats?.bytesSent ?? 0;
+    healthLastAt = Date.now();
+
+    healthTimer = setInterval(checkHealth, THROUGHPUT_WINDOW_MS);
+    healthTimer.unref?.();
+}
+
+/**
+ * Liquidsoap drops back to the AutoDJ when a source stops delivering close to
+ * real time, but it can leave the slow source connected. Comparing the bytes
+ * actually written against the configured bitrate catches that stall even when
+ * the socket never closes.
+ */
+function checkHealth() {
+    if (state !== 'live' || !source) return;
+
+    const stats = source.stats();
+    if (!stats.ready) return; // the source close handler takes care of this
+
+    const now = Date.now();
+    const elapsed = now - healthLastAt;
+    if (elapsed <= 0) return;
+
+    const expected = getSettings().bitrateKbps;
+    const kbps = ((stats.bytesSent - healthLastBytes) * 8) / elapsed;
+    healthLastBytes = stats.bytesSent;
+    healthLastAt = now;
+
+    if (kbps >= expected * MIN_THROUGHPUT_RATIO) {
+        lowThroughputWindows = 0;
+        return;
+    }
+
+    lowThroughputWindows += 1;
+    if (lowThroughputWindows < LOW_THROUGHPUT_WINDOWS) return;
+
+    lowThroughputWindows = 0;
+    abortRun(
+        runId,
+        `el audio se está enviando a ${Math.round(kbps)} kbps (esperado ~${expected}); la captura se quedó atascada`,
+        { fatal: false },
+    );
 }
 
 function markDropped(message) {
@@ -102,6 +210,8 @@ function finishRun(message, { fatal }) {
     stableTimer = null;
     liveAt = null;
     stationWatcher.stop();
+    stopHealthWatch();
+    clearPendingAudio();
 
     if (fatal) {
         attempts = 0;
@@ -111,15 +221,9 @@ function finishRun(message, { fatal }) {
     }
 
     attempts += 1;
-    if (attempts > MAX_ATTEMPTS) {
-        setState('error', `Se agotaron los reintentos: ${message}`);
-        logger.error(`stream retries exhausted: ${message}`);
-        return;
-    }
-
-    const waitMs = Math.min(RETRY_BASE_MS * 2 ** (attempts - 1), RETRY_MAX_MS);
+    const waitMs = Math.min(RETRY_BASE_MS * 2 ** Math.min(attempts - 1, 5), RETRY_MAX_MS);
     setState('reconnecting', message);
-    logger.warn(`stream dropped (${message}); retry ${attempts}/${MAX_ATTEMPTS} in ${waitMs}ms`);
+    logger.warn(`stream dropped (${message}); retry ${attempts} in ${waitMs}ms`);
 
     retryTimer = setTimeout(() => {
         retryTimer = null;
@@ -134,6 +238,10 @@ function abortRun(run, message, { fatal }) {
 
     const clientStats = source?.stats();
     closeSource();
+    clearTimeout(startupTimer);
+    startupTimer = null;
+    stopHealthWatch();
+    clearPendingAudio();
 
     logStderrTail(`run stopped: ${message} (source: ${describeSource(clientStats)})`);
 
@@ -176,13 +284,16 @@ async function connectSource(run, settings) {
         return;
     }
 
-    if (run !== runId) {
-        // A newer run (or a stop) happened while connecting.
+    if (run !== runId || child === null || stopping) {
+        // A newer run (or a stop) happened while connecting. Never leave a
+        // source registered on the harbour without an encoder behind it.
+        connecting = false;
         try { client.close(); } catch { /* already gone */ }
         return;
     }
 
     source = client;
+    connecting = false;
     logger.info(`source connected to ${config.azuracast.host}:${config.azuracast.port}${resolveMount(settings)}`);
 
     client.onClose(() => {
@@ -193,8 +304,12 @@ async function connectSource(run, settings) {
         abortRun(run, 'el servidor cerró la conexión', { fatal: false });
     });
 
-    // The encoder was held back while the source connected: release the audio.
-    child?.stdout.resume();
+    // Audio produced during the handshake is flushed now: ffmpeg never had to
+    // stop capturing, and the harbour starts receiving data immediately.
+    const pending = pendingChunks;
+    clearPendingAudio();
+    for (const chunk of pending) client.write(chunk);
+    if (pending.length > 0 && state === 'starting') markLive();
 }
 
 function spawnFfmpeg() {
@@ -215,7 +330,9 @@ function spawnFfmpeg() {
     setState('starting');
     startedAt = Date.now();
     liveAt = null;
+    firstAudioAt = null;
     stderrTail = [];
+    clearPendingAudio();
 
     const spawned = spawn(config.ffmpegPath, args, {
         windowsHide: true,
@@ -223,15 +340,45 @@ function spawnFfmpeg() {
     });
 
     child = spawned;
-    spawned.stdout.pause(); // no audio is dropped while the source connects
     spawned.stderr.setEncoding('utf8');
     spawned.stderr.on('data', onStderr);
 
     spawned.stdout.on('data', chunk => {
-        if (run !== runId || !source) return;
-        source.write(chunk);
-        if (state === 'starting') markLive();
+        if (run !== runId) return;
+
+        if (firstAudioAt === null) {
+            firstAudioAt = Date.now();
+            clearTimeout(startupTimer);
+            startupTimer = null;
+        }
+
+        if (source) {
+            source.write(chunk);
+            if (state === 'starting') markLive();
+            return;
+        }
+
+        // Nothing is connected yet: keep capturing and buffer only the most
+        // recent audio. The source is opened once real audio exists, so the
+        // harbour never waits on a silent encoder.
+        keepPending(chunk);
+        if (!connecting) {
+            connecting = true;
+            void connectSource(run, settings);
+        }
     });
+
+    // A device that never produces audio would otherwise stay "starting"
+    // forever. Retry with backoff instead of leaving the panel spinning.
+    startupTimer = setTimeout(() => {
+        if (run !== runId || firstAudioAt !== null) return;
+        abortRun(
+            run,
+            `ffmpeg no entregó audio en ${STARTUP_TIMEOUT_MS / 1000}s (revisá el dispositivo "${settings.device}")`,
+            { fatal: false },
+        );
+    }, STARTUP_TIMEOUT_MS);
+    startupTimer.unref?.();
 
     spawned.on('error', error => {
         if (child === spawned) child = null;
@@ -242,8 +389,6 @@ function spawnFfmpeg() {
     });
 
     spawned.on('exit', (code, signal) => handleExit(spawned, code, signal));
-
-    void connectSource(run, settings);
 }
 
 function handleExit(exited, code, signal) {
@@ -252,7 +397,11 @@ function handleExit(exited, code, signal) {
     child = null;
     closeSource();
     clearTimeout(stableTimer);
+    clearTimeout(startupTimer);
     stableTimer = null;
+    startupTimer = null;
+    stopHealthWatch();
+    clearPendingAudio();
     liveAt = null;
 
     const tail = stderrTail.join('\n');

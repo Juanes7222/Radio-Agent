@@ -7,6 +7,10 @@ const MAX_HEADER_BYTES = 16 * 1024;
 // Time the server gets to acknowledge the end of the stream before the socket
 // is destroyed. The retry backoff is longer, so no two sources overlap.
 const CLOSE_GRACE_MS = 800;
+// A TCP connection can stay half-open for hours when the peer or the network
+// disappears. If the socket stops accepting bytes for this long, it is dead.
+const WRITE_STALL_MS = 30_000;
+const WATCHDOG_INTERVAL_MS = 5_000;
 
 /**
  * An error from the Icecast/Liquidsoap source connection.
@@ -96,14 +100,33 @@ export function createSourceClient({
     let bytesSent = 0;
     let openedAt = null;
     let lastWriteAt = null;
+    let lastFlushAt = null;
+    let watchdogTimer = null;
 
     let pendingHandshake = null;
     const closeListeners = new Set();
+
+    function stopWatchdog() {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+    }
+
+    /**
+     * The socket can accept writes into its buffer even after the peer stopped
+     * reading. Only flushed bytes prove the connection is alive.
+     */
+    function checkWriteStall() {
+        if (!ready || closed || lastFlushAt === null) return;
+        if (Date.now() - lastFlushAt <= WRITE_STALL_MS) return;
+
+        fail(new SourceError('la conexión de fuente dejó de aceptar datos', { fatal: false }));
+    }
 
     const emitClose = (reason) => {
         if (closed) return;
         closed = true;
         ready = false;
+        stopWatchdog();
         for (const listener of closeListeners) listener(reason);
     };
 
@@ -205,6 +228,9 @@ export function createSourceClient({
         socket.on('close', () => emitClose(new SourceError('el servidor cerró la conexión', { fatal: false })));
         socket.on('data', onData);
 
+        // Detect a peer that vanished without closing the TCP connection.
+        socket.setKeepAlive(true, 10_000);
+
         const handshake = new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 settleHandshake(new SourceError('el servidor no respondió al pedido de fuente', { fatal: false }));
@@ -225,13 +251,28 @@ export function createSourceClient({
 
         ready = true;
         openedAt = Date.now();
+        lastFlushAt = openedAt;
+        watchdogTimer = setInterval(checkWriteStall, WATCHDOG_INTERVAL_MS);
+        watchdogTimer.unref?.();
     }
 
     function write(chunk) {
         if (!ready || closed || !socket) return false;
         bytesSent += chunk.length;
         lastWriteAt = Date.now();
-        return socket.write(chunk);
+
+        try {
+            return socket.write(chunk, error => {
+                if (error) {
+                    fail(new SourceError(`no se pudo escribir en la conexión de fuente: ${error.message}`, { fatal: false }));
+                    return;
+                }
+                lastFlushAt = Date.now();
+            });
+        } catch (error) {
+            fail(new SourceError(`no se pudo escribir en la conexión de fuente: ${error.message}`, { fatal: false }));
+            return false;
+        }
     }
 
     /**
@@ -241,6 +282,7 @@ export function createSourceClient({
      * and the next source is then dropped seconds after it authenticates.
      */
     function close() {
+        stopWatchdog();
         closed = true;
         ready = false;
 
